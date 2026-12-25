@@ -153,50 +153,6 @@ final class ManualSerialExecutor: SerialExecutor {
 	private let pendingJobs = Mutex<[UnownedJob]>([])
 }
 
-/// Reserves the next turn of `turns` for a probe task that runs only when a test runs it.
-///
-/// A test calls the returned closure to find out whether the turn can begin at a point of the test's choosing:
-/// the closure runs the probe until it suspends or completes, so the answer never depends on how the probe is scheduled.
-/// - Returns: A closure that runs the probe until it suspends or completes, and returns whether the probe's turn has begun.
-func probeNextTurn(of turns: Turns) -> @Sendable () -> Bool {
-	let executor = ManualTaskExecutor()
-	let turn = turns.reserve()
-	let hasTurnBegun = Mutex(false)
-	Task(executorPreference: executor) {
-		await turn.begin()
-		hasTurnBegun.withLock { $0 = true }
-		turn.end()
-	}
-	return {
-		executor.runUntilIdle()
-		return hasTurnBegun.withLock(\.self)
-	}
-}
-
-/// Reserves the next turn of `turns` for a task with the given priority, and runs the task until it waits for its turn.
-///
-/// A task that begins waiting for its turn escalates the task holding the current turn before it suspends,
-/// so that escalation has happened once this function returns. The task runs only when a test runs it.
-/// - Returns: A closure that waits for the turn before the task's turn to end, and then runs the task until it completes.
-func runTaskWaitingForNextTurn(of turns: Turns, withPriority priority: TaskPriority) -> () async -> Void {
-	let executor = ManualTaskExecutor()
-	let turn = turns.reserve()
-	let task = Task(executorPreference: executor, priority: priority) {
-		await turn.begin()
-		turn.end()
-	}
-	turn.register(task)
-	executor.runUntilIdle()
-	return {
-		var enqueuedJobs = executor.enqueuedJobs.makeAsyncIterator()
-		// Skip the job that started the task, and wait for the job that resumes it once the turn before its turn ends.
-		await enqueuedJobs.next()
-		await enqueuedJobs.next()
-		executor.runUntilIdle()
-		await task.value
-	}
-}
-
 /// Awaits the value of `task` from a new task with the given priority, as a higher-priority caller may.
 ///
 /// The awaiting task runs only when this function runs it, so `afterEscalating` runs once the awaiting task

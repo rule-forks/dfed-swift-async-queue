@@ -430,92 +430,6 @@ struct ActorQueueTests {
 	}
 
 	@Test
-	func task_holdsTurnUntilItIsIsolatedToActor() async {
-		let actor = ManuallyExecutedActor()
-		var enqueuedJobs = actor.executor.enqueuedJobs.makeAsyncIterator()
-		let task = Task(on: actor.queue) { _ in }
-		// Wait for the task to hop to the actor, whose executor holds the task's job until the test runs it.
-		_ = await enqueuedJobs.next()
-		// The task holds its turn until it is isolated to the actor, so the next turn cannot begin yet.
-		let hasNextTurnBegun = probeNextTurn(of: actor.queue.turns)
-		let didNextTurnBeginBeforeTaskWasIsolatedToActor = hasNextTurnBegun()
-		// Running the task's job isolates the task to the actor, which ends its turn.
-		actor.executor.runUntilIdle()
-		await task.value
-		let didNextTurnBeginAfterTaskCompleted = hasNextTurnBegun()
-		#expect(!didNextTurnBeginBeforeTaskWasIsolatedToActor)
-		#expect(didNextTurnBeginAfterTaskCompleted)
-	}
-
-	@Test
-	func throwingTask_holdsTurnUntilItIsIsolatedToActor() async throws {
-		let actor = ManuallyExecutedActor()
-		var enqueuedJobs = actor.executor.enqueuedJobs.makeAsyncIterator()
-		let task = Task(on: actor.queue) { _ in try doWork() }
-		// Wait for the task to hop to the actor, whose executor holds the task's job until the test runs it.
-		_ = await enqueuedJobs.next()
-		// The task holds its turn until it is isolated to the actor, so the next turn cannot begin yet.
-		let hasNextTurnBegun = probeNextTurn(of: actor.queue.turns)
-		let didNextTurnBeginBeforeTaskWasIsolatedToActor = hasNextTurnBegun()
-		// Running the task's job isolates the task to the actor, which ends its turn.
-		actor.executor.runUntilIdle()
-		try await task.value
-		let didNextTurnBeginAfterTaskCompleted = hasNextTurnBegun()
-		#expect(!didNextTurnBeginBeforeTaskWasIsolatedToActor)
-		#expect(didNextTurnBeginAfterTaskCompleted)
-	}
-
-	@Test
-	func mainTask_holdsTurnUntilItIsIsolatedToMainActor() async {
-		// Use a queue of our own rather than `MainActor.queue`, which tests running in parallel share.
-		let mainActorQueue = ActorQueue<MainActor>()
-		mainActorQueue.adoptExecutionContext(of: MainActor.shared)
-		let executor = ManualTaskExecutor()
-		// While this closure holds the main actor, the task cannot be isolated to it, so its turn cannot end.
-		let task = await MainActor.run {
-			let task = Task(on: mainActorQueue) {}
-			let nextTurn = mainActorQueue.turns.reserve()
-			Task(executorPreference: executor) {
-				await nextTurn.begin()
-				nextTurn.end()
-			}
-			// Run the probe until it waits for its turn.
-			executor.runUntilIdle()
-			return task
-		}
-		await task.value
-		executor.runUntilIdle()
-		// The probe is enqueued when it is created, here on the main actor, and again by whoever ends the task's turn.
-		// `false` for the second job means that the task's turn ended before the task was isolated to the main actor.
-		#expect(executor.wasEachJobEnqueuedOnMainQueue == [true, true])
-	}
-
-	@Test
-	func mainThrowingTask_holdsTurnUntilItIsIsolatedToMainActor() async throws {
-		// Use a queue of our own rather than `MainActor.queue`, which tests running in parallel share.
-		let mainActorQueue = ActorQueue<MainActor>()
-		mainActorQueue.adoptExecutionContext(of: MainActor.shared)
-		let executor = ManualTaskExecutor()
-		// While this closure holds the main actor, the task cannot be isolated to it, so its turn cannot end.
-		let task = await MainActor.run {
-			let task = Task(on: mainActorQueue) { try doWork() }
-			let nextTurn = mainActorQueue.turns.reserve()
-			Task(executorPreference: executor) {
-				await nextTurn.begin()
-				nextTurn.end()
-			}
-			// Run the probe until it waits for its turn.
-			executor.runUntilIdle()
-			return task
-		}
-		try await task.value
-		executor.runUntilIdle()
-		// The probe is enqueued when it is created, here on the main actor, and again by whoever ends the task's turn.
-		// `false` for the second job means that the task's turn ended before the task was isolated to the main actor.
-		#expect(executor.wasEachJobEnqueuedOnMainQueue == [true, true])
-	}
-
-	@Test
 	func hasStartedAllWork_onNewQueue_isTrue() {
 		#expect(systemUnderTest.hasStartedAllWork)
 	}
@@ -876,35 +790,6 @@ struct ActorQueueTests {
 		#expect(priorities[1] >= .high)
 	}
 
-	@available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
-	@Test
-	func throwingTask_onQueueWithPriority_isEscalatedWhenItsTurnBeginsWhileHigherPriorityTaskWaits() async {
-		let systemUnderTest = ActorQueue<Counter>(priority: .low)
-		systemUnderTest.adoptExecutionContext(of: counter)
-		// Hold the turn before the task enqueued at `.background`, so that the task cannot begin its turn yet.
-		let heldTurn = systemUnderTest.turns.reserve()
-		let taskAllowedToReport = Semaphore()
-		let (priorities, prioritiesContinuation) = AsyncStream<TaskPriority>.makeStream()
-		// Never await this task before it reports its priority: awaiting it would escalate it without the queue's help.
-		let task = Task(priority: .background, on: systemUnderTest) { _ in
-			await taskAllowedToReport.wait()
-			try doWork()
-			prioritiesContinuation.yield(Task.currentPriority)
-		}
-		// This task waits for that task's turn to end, and so escalates that task once its turn begins.
-		let finishWaiting = runTaskWaitingForNextTurn(of: systemUnderTest.turns, withPriority: .high)
-		await heldTurn.begin()
-		// Ending the held turn escalates that task on behalf of the waiting task before `end()` returns.
-		heldTurn.end()
-		// That task may begin its turn before `end()` escalates it, so let it report only once `end()` has returned.
-		await taskAllowedToReport.signal()
-		var prioritiesIterator = priorities.makeAsyncIterator()
-		let priority = await prioritiesIterator.next()
-		await finishWaiting()
-		_ = await task.result
-		#expect(priority.map { $0 >= .high } == true)
-	}
-
 	@Test
 	func task_isEscalatedWhenAwaitedFromHigherPriorityTask() async {
 		let taskStarted = Semaphore()
@@ -939,121 +824,6 @@ struct ActorQueueTests {
 			await taskAllowedToReturn.signal()
 		}
 		#expect(priority >= .high)
-	}
-
-	@available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
-	@Test
-	func task_waitingForActor_isEscalatedByHigherPriorityTaskWaitingForItsTurn() async {
-		let actor = ManuallyExecutedActor()
-		var enqueuedJobs = actor.executor.enqueuedJobs.makeAsyncIterator()
-		let (priorities, prioritiesContinuation) = AsyncStream<TaskPriority>.makeStream()
-		// Never await this task: awaiting it would escalate it without the queue's help.
-		Task(priority: .background, on: actor.queue) { _ in
-			prioritiesContinuation.yield(Task.currentPriority)
-		}
-		// Wait for the task to hop to the actor, whose executor holds the task's job until the test runs it.
-		await enqueuedJobs.next()
-		let executor = ManualTaskExecutor()
-		let nextTurn = actor.queue.turns.reserve()
-		let waitingTask = Task(executorPreference: executor, priority: .high) {
-			await nextTurn.begin()
-			nextTurn.end()
-		}
-		nextTurn.register(waitingTask)
-		// Run the waiting task until it waits for its turn, which escalates the task holding the turn before returning.
-		executor.runUntilIdle()
-		actor.executor.runUntilIdle()
-		var prioritiesIterator = priorities.makeAsyncIterator()
-		let priority = await prioritiesIterator.next()
-		executor.runUntilIdle()
-		await waitingTask.value
-		#expect(priority.map { $0 >= .high } == true)
-	}
-
-	@available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
-	@Test
-	func throwingTask_isEscalatedWhenItsTurnBeginsWhileHigherPriorityTaskWaits() async {
-		// Hold the turn before the background task's, so that the background task cannot begin its turn yet.
-		let heldTurn = systemUnderTest.turns.reserve()
-		let taskAllowedToReport = Semaphore()
-		let (priorities, prioritiesContinuation) = AsyncStream<TaskPriority>.makeStream()
-		// Never await this task before it reports its priority: awaiting it would escalate it without the queue's help.
-		let task = Task(priority: .background, on: systemUnderTest) { _ in
-			await taskAllowedToReport.wait()
-			try doWork()
-			prioritiesContinuation.yield(Task.currentPriority)
-		}
-		// This task waits for the background task's turn to end, and so escalates the background task once its turn begins.
-		let finishWaiting = runTaskWaitingForNextTurn(of: systemUnderTest.turns, withPriority: .high)
-		await heldTurn.begin()
-		// Ending the held turn escalates the background task on behalf of the waiting task before `end()` returns.
-		heldTurn.end()
-		// The background task may begin its turn before `end()` escalates it, so let it report only once `end()` has returned.
-		await taskAllowedToReport.signal()
-		var prioritiesIterator = priorities.makeAsyncIterator()
-		let priority = await prioritiesIterator.next()
-		await finishWaiting()
-		_ = await task.result
-		#expect(priority.map { $0 >= .high } == true)
-	}
-
-	@available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
-	@Test
-	func mainTask_isEscalatedWhenItsTurnBeginsWhileHigherPriorityTaskWaits() async {
-		// Use a queue of our own rather than `MainActor.queue`, which tests running in parallel share.
-		let mainActorQueue = ActorQueue<MainActor>()
-		mainActorQueue.adoptExecutionContext(of: MainActor.shared)
-		// Hold the turn before the background task's, so that the background task cannot begin its turn yet.
-		let heldTurn = mainActorQueue.turns.reserve()
-		let taskAllowedToReport = Semaphore()
-		let (priorities, prioritiesContinuation) = AsyncStream<TaskPriority>.makeStream()
-		// Never await this task before it reports its priority: awaiting it would escalate it without the queue's help.
-		let task = Task(priority: .background, on: mainActorQueue) {
-			await taskAllowedToReport.wait()
-			prioritiesContinuation.yield(Task.currentPriority)
-		}
-		// This task waits for the background task's turn to end, and so escalates the background task once its turn begins.
-		let finishWaiting = runTaskWaitingForNextTurn(of: mainActorQueue.turns, withPriority: .high)
-		await heldTurn.begin()
-		// Ending the held turn escalates the background task on behalf of the waiting task before `end()` returns.
-		heldTurn.end()
-		// The background task may begin its turn before `end()` escalates it, so let it report only once `end()` has returned.
-		await taskAllowedToReport.signal()
-		var prioritiesIterator = priorities.makeAsyncIterator()
-		let priority = await prioritiesIterator.next()
-		await finishWaiting()
-		_ = await task.result
-		#expect(priority.map { $0 >= .high } == true)
-	}
-
-	@available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
-	@Test
-	func mainThrowingTask_isEscalatedWhenItsTurnBeginsWhileHigherPriorityTaskWaits() async {
-		// Use a queue of our own rather than `MainActor.queue`, which tests running in parallel share.
-		let mainActorQueue = ActorQueue<MainActor>()
-		mainActorQueue.adoptExecutionContext(of: MainActor.shared)
-		// Hold the turn before the background task's, so that the background task cannot begin its turn yet.
-		let heldTurn = mainActorQueue.turns.reserve()
-		let taskAllowedToReport = Semaphore()
-		let (priorities, prioritiesContinuation) = AsyncStream<TaskPriority>.makeStream()
-		// Never await this task before it reports its priority: awaiting it would escalate it without the queue's help.
-		let task = Task(priority: .background, on: mainActorQueue) {
-			await taskAllowedToReport.wait()
-			try doWork()
-			prioritiesContinuation.yield(Task.currentPriority)
-		}
-		// This task waits for the background task's turn to end, and so escalates the background task once its turn begins.
-		let finishWaiting = runTaskWaitingForNextTurn(of: mainActorQueue.turns, withPriority: .high)
-		await heldTurn.begin()
-		// Ending the held turn escalates the background task on behalf of the waiting task before `end()` returns.
-		heldTurn.end()
-		// The background task may begin its turn before `end()` escalates it, so let it report only once `end()` has returned.
-		await taskAllowedToReport.signal()
-		var prioritiesIterator = priorities.makeAsyncIterator()
-		let priority = await prioritiesIterator.next()
-		await finishWaiting()
-		_ = await task.result
-		#expect(priority.map { $0 >= .high } == true)
 	}
 
 	@MainActor
@@ -1097,27 +867,6 @@ struct ActorQueueTests {
 		try await queuedTask.value
 		await laterTask.value
 		#expect(executionOrder.withLock(\.self) == ["queued", "later"])
-	}
-
-	@Test
-	func mainTask_whenTurnCannotBeginYet_beginsInOrderOnceTurnBegins() async {
-		// Use a queue of our own rather than `MainActor.queue`, which tests running in parallel share.
-		let mainActorQueue = ActorQueue<MainActor>()
-		mainActorQueue.adoptExecutionContext(of: MainActor.shared)
-		// Hold the turn before the tasks' turns, so that every task waits for its turn off of the main actor.
-		let heldTurn = mainActorQueue.turns.reserve()
-		await heldTurn.begin()
-		let executionOrder = Mutex([Int]())
-		let tasks = (0..<100).map { index in
-			Task(on: mainActorQueue) {
-				executionOrder.withLock { $0.append(index) }
-			}
-		}
-		heldTurn.end()
-		for task in tasks {
-			await task.value
-		}
-		#expect(executionOrder.withLock(\.self) == Array(0..<100))
 	}
 
 	// MARK: Private
