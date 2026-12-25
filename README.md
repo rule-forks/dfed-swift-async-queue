@@ -31,6 +31,8 @@ swift package config set-mirror --original https://github.com/dfed/swift-async-q
 swift package config set-mirror --original https://github.com/dfed/swift-async-queue.git --mirror https://github.com/rule-forks/dfed-swift-async-queue
 ```
 
+On Apple platforms a mirror helps only where the package that takes the original declares version 27 too: SwiftPM refuses a package that depends on one with a higher minimum version than its own. Most libraries declare a lower one, and such a library needs a fork of its own before it can stand beside this one there. Linux has no such limit.
+
 Name the branch `main`: there are no version tags until rule.codes' packages have theirs. A dependency that names a version of the original then takes this fork's `main` as well, because the root package names that branch. It builds with Swift 6.4.
 
 No rule.codes package depends on this one.
