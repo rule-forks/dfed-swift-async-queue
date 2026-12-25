@@ -39,10 +39,6 @@ No rule.codes package depends on this one.
 
 - target `AsyncQueueTests`: the original's test files reach into its internal types (`Turns`, `FIFOQueue.turns`), which are not here, so they do not compile as they stand. The target `AsyncQueue Public API Tests` holds the 145 tests of the original that use only its public API, with every expectation unchanged; 60 tests of the internal types are left out.
 
-## Not finished
-
-The test that gives the original and this fork the same input from a stated seed, and compares what comes out and what it costs, is not here yet: its one form for all forks is being made.
-
 ## License
 
 This package's own code is under AGPL 3.0 only, in `LICENSE`. rule.codes sells a commercial licence for it at https://rule.codes. The names, documentation, tests and the code that comes from the original are Dan Federman's, under the MIT licence in `LICENSE-MIT`. Each file that comes from the original keeps its header.
